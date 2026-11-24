@@ -13674,12 +13674,19 @@ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer) {
     return buffer->buft->iface.get_name == ggml_backend_vk_buffer_type_name;
 }
 
-static void ggml_vk_clear_buffer_cache(const vk_device & device) {
-    for (auto & buffer : device->buffer_cache) {
-        ggml_vk_destroy_buffer(buffer);
+static void ggml_vk_trim_buffer_cache(const vk_device & device, size_t limit) {
+    auto & cache = device->buffer_cache;
+    auto it = cache.begin();
+    while (device->buffer_cache_bytes > limit) {
+        device->buffer_cache_bytes -= (*it)->size;
+        ggml_vk_destroy_buffer(*it);
+        ++it;
     }
-    device->buffer_cache.clear();
-    device->buffer_cache_bytes = 0;
+    cache.erase(cache.begin(), it);
+}
+
+static void ggml_vk_clear_buffer_cache(const vk_device & device) {
+    ggml_vk_trim_buffer_cache(device, 0);
 }
 
 void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -13692,10 +13699,9 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
         return;
     }
     std::lock_guard<std::recursive_mutex> guard(device->mutex);
-    constexpr size_t cache_limit = size_t(1024) * 1024 * 1024;
     if (device->buffer_cache_enabled && device->backend_count > 0 && ctx->dev_buffer &&
         ctx->dev_buffer.use_count() == 1 && ctx->dev_buffer->size > 0 &&
-        ctx->dev_buffer->size <= cache_limit - device->buffer_cache_bytes &&
+        ctx->dev_buffer->size <= device->buffer_cache_limit - device->buffer_cache_bytes &&
         (ctx->dev_buffer->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
         device->buffer_cache_bytes += ctx->dev_buffer->size;
         device->buffer_cache.push_back(std::move(ctx->dev_buffer));
@@ -13866,7 +13872,7 @@ const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
     return ctx->name.c_str();
 }
 
-ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+static ggml_backend_buffer_t ggml_backend_vk_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size, bool cache_only) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
     std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
@@ -13881,10 +13887,13 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
             dev_buffer = std::move(*found);
             cache.erase(found);
             ctx->device->buffer_cache_bytes -= size;
-        } else {
+        } else if (!cache_only) {
             // Release idle allocations before growing the device working set.
             ggml_vk_clear_buffer_cache(ctx->device);
         }
+    }
+    if (cache_only && !dev_buffer) {
+        return nullptr;
     }
     try {
         if (!dev_buffer) {
@@ -13897,6 +13906,17 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
 
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+}
+
+ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    return ggml_backend_vk_alloc_buffer(buft, size, false);
+}
+
+static ggml_backend_buffer_t ggml_backend_vk_try_alloc_buffer_from_cache(ggml_backend_buffer_type_t buft, size_t size) {
+    if (buft->iface.alloc_buffer != ggml_backend_vk_buffer_type_alloc_buffer) {
+        return nullptr;
+    }
+    return ggml_backend_vk_alloc_buffer(buft, size, true);
 }
 
 size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -14007,6 +14027,7 @@ void ggml_backend_vk_free(ggml_backend_t backend) {
         if (--ctx->device->backend_count == 0) {
             ggml_vk_clear_buffer_cache(ctx->device);
             ctx->device->buffer_cache_enabled = false;
+            ctx->device->buffer_cache_limit = ctx->device->default_buffer_cache_limit;
         }
     }
 
@@ -16475,11 +16496,18 @@ void ggml_backend_vk_get_device_description(int device, char * description, size
     ggml_vk_get_device_description(dev_idx, description, description_size);
 }
 
-void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total) {
+static void ggml_vk_get_device_memory(int device, size_t * free, size_t * total, size_t * cached) {
     GGML_ASSERT(device < (int) vk_instance.device_indices.size());
     GGML_ASSERT(device < (int) vk_instance.device_supports_membudget.size());
 
     const auto initialized = std::atomic_load(&vk_instance.devices[device]);
+    std::unique_lock<std::recursive_mutex> cache_lock;
+    if (initialized) {
+        cache_lock = std::unique_lock<std::recursive_mutex>(initialized->mutex);
+    }
+    if (cached != nullptr) {
+        *cached = initialized ? initialized->buffer_cache_bytes : 0;
+    }
     vk::PhysicalDevice vkdev = initialized ? initialized->physical_device :
         vk_instance.instance.enumeratePhysicalDevices()[vk_instance.device_indices[device]];
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgetprops;
@@ -16512,12 +16540,13 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
             }
         }
     }
-    if (membudget_supported) {
-        if (initialized) {
-            std::lock_guard<std::recursive_mutex> guard(initialized->mutex);
-            *free += std::min(initialized->buffer_cache_bytes, *total - std::min(*free, *total));
-        }
+    if (cached == nullptr && membudget_supported && initialized) {
+        *free += std::min(initialized->buffer_cache_bytes, *total - std::min(*free, *total));
     }
+}
+
+void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total) {
+    ggml_vk_get_device_memory(device, free, total, nullptr);
 }
 
 static vk::PhysicalDeviceType ggml_backend_vk_get_device_type(int device_idx) {
@@ -16582,6 +16611,11 @@ static const char * ggml_backend_vk_device_get_description(ggml_backend_dev_t de
 static void ggml_backend_vk_device_get_memory(ggml_backend_dev_t device, size_t * free, size_t * total) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)device->context;
     ggml_backend_vk_get_device_memory(ctx->device, free, total);
+}
+
+static void ggml_backend_vk_get_buffer_cache_memory(ggml_backend_dev_t dev, size_t * free, size_t * total, size_t * cached) {
+    auto * ctx = static_cast<ggml_backend_vk_device_context *>(dev->context);
+    ggml_vk_get_device_memory(ctx->device, free, total, cached);
 }
 
 static ggml_backend_buffer_type_t ggml_backend_vk_device_get_buffer_type(ggml_backend_dev_t dev) {
@@ -17486,6 +17520,16 @@ static void ggml_backend_vk_clear_buffer_cache(ggml_backend_t backend) {
     ggml_vk_clear_buffer_cache(ctx->device);
 }
 
+static void ggml_backend_vk_set_buffer_cache_limit(ggml_backend_dev_t dev, size_t limit) {
+    auto * ctx = static_cast<ggml_backend_vk_device_context *>(dev->context);
+    auto device = std::atomic_load(&vk_instance.devices[ctx->device]);
+    if (device) {
+        std::lock_guard<std::recursive_mutex> guard(device->mutex);
+        device->buffer_cache_limit = std::min(limit, device->default_buffer_cache_limit);
+        ggml_vk_trim_buffer_cache(device, device->buffer_cache_limit);
+    }
+}
+
 static bool ggml_vk_ext_compute_info(ggml_backend_dev_t dev, ggml_ext_vulkan_compute_info * info) {
     if (!dev || !info || ggml_backend_dev_backend_reg(dev) != ggml_backend_vk_reg()) {
         return false;
@@ -17823,6 +17867,15 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_clear_buffer_cache") == 0) {
         return reinterpret_cast<void *>(ggml_backend_vk_clear_buffer_cache);
+    }
+    if (strcmp(name, "ggml_backend_get_buffer_cache_memory") == 0) {
+        return reinterpret_cast<void *>(ggml_backend_vk_get_buffer_cache_memory);
+    }
+    if (strcmp(name, "ggml_backend_set_buffer_cache_limit") == 0) {
+        return reinterpret_cast<void *>(ggml_backend_vk_set_buffer_cache_limit);
+    }
+    if (strcmp(name, "ggml_backend_try_alloc_buffer_from_cache") == 0) {
+        return reinterpret_cast<void *>(ggml_backend_vk_try_alloc_buffer_from_cache);
     }
     return nullptr;
 }

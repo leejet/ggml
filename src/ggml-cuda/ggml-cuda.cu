@@ -957,10 +957,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 struct ggml_cuda_reusable_buffers {
     struct entry { void * ptr; size_t size; };
-    static constexpr size_t limit = 4ULL * 1024 * 1024 * 1024;
+    static constexpr size_t default_limit = 4ULL * 1024 * 1024 * 1024;
     std::mutex mutex;
     std::vector<entry> entries;
     size_t bytes = 0;
+    size_t limit = default_limit;
+    size_t backend_count = 0;
     int physical_device = -1;
     bool enabled = false;
     ~ggml_cuda_reusable_buffers() {
@@ -968,10 +970,14 @@ struct ggml_cuda_reusable_buffers {
             for (const auto & entry : entries) cudaFree(entry.ptr);
         }
     }
-    void clear() {
-        for (const auto & entry : entries) CUDA_CHECK(cudaFree(entry.ptr));
-        entries.clear();
-        bytes = 0;
+    void trim(size_t target) {
+        auto it = entries.begin();
+        while (bytes > target) {
+            CUDA_CHECK(cudaFree(it->ptr));
+            bytes -= it->size;
+            ++it;
+        }
+        entries.erase(entries.begin(), it);
     }
 };
 static ggml_cuda_reusable_buffers & ggml_cuda_reusable_buffer_pool(int device) {
@@ -983,7 +989,7 @@ static bool ggml_cuda_reuse_buffers_enabled(int device) {
     std::lock_guard<std::mutex> lock(pool.mutex);
     return pool.enabled;
 }
-static void * ggml_cuda_take_reusable_buffer(int device, size_t size) {
+static void * ggml_cuda_take_reusable_buffer(int device, size_t size, bool cache_only) {
     auto & pool = ggml_cuda_reusable_buffer_pool(device);
     std::lock_guard<std::mutex> lock(pool.mutex);
     if (!pool.enabled) {
@@ -998,16 +1004,18 @@ static void * ggml_cuda_take_reusable_buffer(int device, size_t size) {
             return ptr;
         }
     }
-    size_t free_bytes, total_bytes;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    if (size > free_bytes || free_bytes - size < 256ULL * 1024 * 1024) pool.clear();
+    if (!cache_only) {
+        size_t free_bytes, total_bytes;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (size > free_bytes || free_bytes - size < 256ULL * 1024 * 1024) pool.trim(0);
+    }
     return nullptr;
 }
 static void ggml_cuda_clear_reusable_buffers(int device) {
     ggml_cuda_set_device(device);
     auto & pool = ggml_cuda_reusable_buffer_pool(device);
     std::lock_guard<std::mutex> lock(pool.mutex);
-    pool.clear();
+    pool.trim(0);
 }
 static void ggml_cuda_return_reusable_buffer(int device, void * ptr, size_t size) {
     ggml_cuda_set_device(device);
@@ -1015,15 +1023,11 @@ static void ggml_cuda_return_reusable_buffer(int device, void * ptr, size_t size
     auto & pool = ggml_cuda_reusable_buffer_pool(device);
     std::lock_guard<std::mutex> lock(pool.mutex);
     // Buffers allocated while enabled may be returned after the cache is disabled.
-    if (!pool.enabled) {
+    if (!pool.enabled || size > pool.limit) {
         CUDA_CHECK(cudaFree(ptr));
         return;
     }
-    while (!pool.entries.empty() && pool.bytes + size > pool.limit) {
-        CUDA_CHECK(cudaFree(pool.entries.front().ptr));
-        pool.bytes -= pool.entries.front().size;
-        pool.entries.erase(pool.entries.begin());
-    }
+    pool.trim(pool.limit - size);
     pool.entries.push_back({ptr, size});
     pool.bytes += size;
 }
@@ -1287,14 +1291,17 @@ static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
 }
 
-static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+static ggml_backend_buffer_t ggml_backend_cuda_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size, bool cache_only) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
 
     ggml_cuda_set_device(buft_ctx->device);
 
-    void * dev_ptr = nullptr;
-    const bool reusable = size > 0 && size <= ggml_cuda_reusable_buffers::limit && ggml_cuda_reuse_buffers_enabled(buft_ctx->device);
-    if (size > 0 && ggml_cuda_reuse_buffers_enabled(buft_ctx->device)) dev_ptr = ggml_cuda_take_reusable_buffer(buft_ctx->device, size);
+    void * dev_ptr = size > 0 ? ggml_cuda_take_reusable_buffer(buft_ctx->device, size, cache_only) : nullptr;
+    if (cache_only && dev_ptr == nullptr) {
+        return nullptr;
+    }
+    const bool reusable = size <= ggml_cuda_reusable_buffers::default_limit &&
+        (dev_ptr != nullptr || ggml_cuda_reuse_buffers_enabled(buft_ctx->device));
     cudaError_t err = dev_ptr != nullptr ? cudaSuccess : ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
@@ -1307,6 +1314,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     if (reusable) ctx->reusable_size = size;
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    return ggml_backend_cuda_alloc_buffer(buft, size, false);
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_try_alloc_buffer_from_cache(ggml_backend_buffer_type_t buft, size_t size) {
+    if (buft->iface.alloc_buffer != ggml_backend_cuda_buffer_type_alloc_buffer) {
+        return nullptr;
+    }
+    return ggml_backend_cuda_alloc_buffer(buft, size, true);
 }
 
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -3379,7 +3397,14 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
-    ggml_cuda_clear_reusable_buffers(cuda_ctx->device);
+    {
+        auto & pool = ggml_cuda_reusable_buffer_pool(cuda_ctx->device);
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        pool.trim(0);
+        if (--pool.backend_count == 0) {
+            pool.limit = pool.default_limit;
+        }
+    }
     delete cuda_ctx;
     delete backend;
 }
@@ -3393,7 +3418,7 @@ void ggml_backend_cuda_set_buffer_cache_enabled(ggml_backend_t backend, bool ena
     const char * setting = std::getenv("GGML_CUDA_REUSE_BUFFERS");
     pool.enabled = enabled && (setting == nullptr || std::atoi(setting) != 0) && !ggml_cuda_unified_memory_enabled();
     if (!pool.enabled) {
-        pool.clear();
+        pool.trim(0);
     }
 }
 
@@ -6608,8 +6633,13 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 }
 #endif // defined(__linux__)
 
-static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+static void ggml_backend_cuda_get_buffer_cache_memory(ggml_backend_dev_t dev, size_t * free, size_t * total, size_t * cached) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
+    auto & pool = ggml_cuda_reusable_buffer_pool(ctx->device);
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    if (cached != nullptr) {
+        *cached = pool.bytes;
+    }
     ggml_cuda_set_device(ctx->device);
     cudaError_t err = cudaMemGetInfo(free, total);
     if (err != cudaSuccess) {
@@ -6642,9 +6672,7 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
     }
 #endif // defined(__linux__) && !defined(GGML_USE_HIP)
 
-    if (*free < *total && ggml_cuda_reuse_buffers_enabled(ctx->device)) {
-        auto & pool = ggml_cuda_reusable_buffer_pool(ctx->device);
-        std::lock_guard<std::mutex> lock(pool.mutex);
+    if (cached == nullptr && *free < *total) {
         *free += std::min(pool.bytes, *total - *free);
     }
 
@@ -6652,6 +6680,21 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
     const int share_count = ggml_cuda_physical_device_share_count(ctx->device);
     *free  /= share_count;
     *total /= share_count;
+}
+
+static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    ggml_backend_cuda_get_buffer_cache_memory(dev, free, total, nullptr);
+}
+
+static void ggml_backend_cuda_set_buffer_cache_limit(ggml_backend_dev_t dev, size_t limit) {
+    auto * ctx = static_cast<ggml_backend_cuda_device_context *>(dev->context);
+    auto & pool = ggml_cuda_reusable_buffer_pool(ctx->device);
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.limit = std::min(limit, pool.default_limit);
+    if (pool.bytes > pool.limit) {
+        ggml_cuda_set_device(ctx->device);
+        pool.trim(pool.limit);
+    }
 }
 
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
@@ -7499,6 +7542,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_clear_buffer_cache") == 0) {
         return (void *) ggml_backend_cuda_clear_buffer_cache;
     }
+    if (strcmp(name, "ggml_backend_get_buffer_cache_memory") == 0) {
+        return (void *) ggml_backend_cuda_get_buffer_cache_memory;
+    }
+    if (strcmp(name, "ggml_backend_set_buffer_cache_limit") == 0) {
+        return (void *) ggml_backend_cuda_set_buffer_cache_limit;
+    }
+    if (strcmp(name, "ggml_backend_try_alloc_buffer_from_cache") == 0) {
+        return (void *) ggml_backend_cuda_try_alloc_buffer_from_cache;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
@@ -7586,6 +7638,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
         /* .context = */ ctx,
     };
+
+    {
+        auto & pool = ggml_cuda_reusable_buffer_pool(device);
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        ++pool.backend_count;
+    }
 
     return cuda_backend;
 }

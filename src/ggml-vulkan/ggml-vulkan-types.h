@@ -688,8 +688,10 @@ class vk_memory_logger;
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
+    static constexpr size_t default_buffer_cache_limit = size_t(1024) * 1024 * 1024;
     bool buffer_cache_enabled = false;
     size_t buffer_cache_bytes = 0;
+    size_t buffer_cache_limit = default_buffer_cache_limit;
     size_t backend_count = 0;
     std::vector<vk_buffer> buffer_cache;
 
