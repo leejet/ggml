@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -1490,9 +1491,16 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
-void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, struct ggml_cgraph * graph,
+                                                bool reuse_workspaces) {
+    using workspace_ptr = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+    std::vector<std::pair<int, workspace_ptr>> previous_workspaces;
     for (int i = 0; i < sched->n_splits; ++i) {
-        ggml_ext_plan_free(sched->splits[i].ext_plan);
+        ggml_backend_buffer_t workspace = nullptr;
+        ggml_ext_plan_free(sched->splits[i].ext_plan, reuse_workspaces ? &workspace : nullptr);
+        if (workspace) {
+            previous_workspaces.emplace_back(sched->splits[i].backend_id, workspace_ptr(workspace, ggml_backend_buffer_free));
+        }
         sched->splits[i].ext_plan = nullptr;
     }
     // reset splits
@@ -1920,7 +1928,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
         split->ext_plan = ggml_ext_plan_create(sched->backends[split->backend_id], &split->graph,
                 &opt_params, sched->n_copies == 1 && !sched->callback_eval);
+        // Carry exact-size storage between plans without sending it through the idle pool.
+        for (auto & entry : previous_workspaces) {
+            if (entry.first == split->backend_id && ggml_ext_plan_reuse_workspace(split->ext_plan, entry.second.get())) {
+                entry.second.release();
+                break;
+            }
+        }
     }
+    previous_workspaces.clear();
     ggml_gallocr_set_skipped_tensors(sched->galloc, alloc_plan.skipped.data(), alloc_plan.skipped.size());
 
     // each dep is added to graph_copy as a GGML_OP_NONE node with the kept tensors as srcs
@@ -2047,6 +2063,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
     }
+}
+
+void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    ggml_backend_sched_split_graph_impl(sched, graph, false);
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
@@ -2486,7 +2506,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
-    ggml_backend_sched_split_graph(sched, graph);
+    ggml_backend_sched_split_graph_impl(sched, graph, true);
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;

@@ -315,8 +315,10 @@ static void ggml_ext_replay_restore(ggml_ext_plan * plan) {
     }
 }
 
+static constexpr size_t ggml_ext_replay_workspace_budget = 256 * 1024 * 1024;
+
 static void ggml_ext_replay_store(ggml_ext_plan * plan) {
-    const size_t budget = 256 * 1024 * 1024;
+    const size_t budget = ggml_ext_replay_workspace_budget;
     const size_t size = plan->workspace ? ggml_backend_buffer_get_size(plan->workspace) : 0;
     if (size > budget) {
         return;
@@ -602,7 +604,7 @@ ggml_ext_plan * ggml_ext_plan_create(ggml_backend_t backend, ggml_cgraph * graph
     return plan.release();
 }
 
-void ggml_ext_plan_free(ggml_ext_plan * plan) {
+void ggml_ext_plan_free(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace) {
     if (!plan) {
         return;
     }
@@ -619,8 +621,25 @@ void ggml_ext_plan_free(ggml_ext_plan * plan) {
             desc.destroy(step.state, desc.user_data);
         }
     }
-    ggml_backend_buffer_free(plan->workspace);
+    if (workspace) {
+        *workspace = plan->workspace;
+    } else {
+        ggml_backend_buffer_free(plan->workspace);
+    }
     delete plan;
+}
+
+bool ggml_ext_plan_reuse_workspace(ggml_ext_plan * plan, ggml_backend_buffer_t workspace) {
+    if (!plan || !workspace || plan->workspace) {
+        return false;
+    }
+    const size_t size = ggml_backend_buffer_get_size(workspace);
+    // Preserve replay lookups for workspaces that fit the replay cache.
+    if (size != ggml_ext_plan_workspace_size(plan) || (plan->reusable && size <= ggml_ext_replay_workspace_budget)) {
+        return false;
+    }
+    plan->workspace = workspace;
+    return true;
 }
 
 size_t ggml_ext_plan_workspace_size(const ggml_ext_plan * plan) {
