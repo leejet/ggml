@@ -12,6 +12,52 @@ __embed_ggml-common.h__
 
 #define QK_NL 16 // shared by mul_mm and get_rows_q instantiations
 
+struct ggml_fp8_e5m2_metal {
+    uint8_t value;
+};
+
+struct ggml_fp8_e5m2x4_metal {
+    packed_uchar4 values;
+};
+
+struct ggml_fp8_e5m2x16_metal {
+    ggml_fp8_e5m2x4_metal rows[4];
+};
+
+// E5M2 has the same sign and exponent layout as binary16.
+static inline half unpack_e5m2(ggml_fp8_e5m2_metal x) {
+    return as_type<half>(ushort(ushort(x.value) << 8));
+}
+
+static inline half4 unpack_e5m2(ggml_fp8_e5m2x4_metal x) {
+    return as_type<half4>(ushort4(ushort4(x.values) << 8));
+}
+
+template <typename T>
+static inline T unpack_matmul_weight(T x) {
+    return x;
+}
+
+static inline float unpack_matmul_weight(ggml_fp8_e5m2_metal x) {
+    return float(unpack_e5m2(x));
+}
+
+template <typename T>
+static inline float4 unpack_matmul_weights4(T x) {
+    return float4(x);
+}
+
+static inline float4 unpack_matmul_weights4(ggml_fp8_e5m2x4_metal x) {
+    return float4(unpack_e5m2(x));
+}
+
+template <typename type4x4>
+void dequantize_e5m2(device const ggml_fp8_e5m2x16_metal * src, short il, thread type4x4 & reg) {
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        reg[i] = unpack_e5m2(src->rows[i]);
+    }
+}
+
 // NOTE: this is not dequantizing - we are simply fitting the template
 template <typename type4x4>
 void dequantize_f32(device const float4x4 * src, short il, thread type4x4 & reg) {
