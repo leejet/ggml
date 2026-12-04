@@ -1534,6 +1534,12 @@ static bool ggml_metal_supports_mul_mat_op(
         return false;
     }
 
+    if (op->src[0]->type == GGML_TYPE_F8_E5M2) {
+        const enum ggml_type type = op->src[1]->type;
+        return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) &&
+               (type == GGML_TYPE_F32 || (op->op == GGML_OP_MUL_MAT && type == GGML_TYPE_F16));
+    }
+
     if (op->src[1]->type != GGML_TYPE_F16) {
         return true;
     }

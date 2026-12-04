@@ -984,7 +984,7 @@ void kernel_mul_mv_t_t_impl(
 
             float sumq = 0.f;
             FOR_UNROLL (short i = 0; i < NF; ++i) {
-                sumq += xb[i] * yl[i];
+                sumq += unpack_matmul_weight(xb[i]) * yl[i];
             }
 
             sumf[row] += sumq;
@@ -995,7 +995,7 @@ void kernel_mul_mv_t_t_impl(
 
     for (int i = nb*NB + sgitg*NW + tiisg; i < args.ne00; i += NW*NSG) {
         for (short row = 0; row < NR0; row++) {
-            sumf[row] += ax[row][i] * y[i];
+            sumf[row] += unpack_matmul_weight(ax[row][i]) * y[i];
         }
     }
 
@@ -1039,6 +1039,8 @@ typedef decltype(kernel_mul_mv_t_t<half, half>) mul_mv_t_t;
 
 template [[host_name("kernel_mul_mv_f32_f32")]]   kernel mul_mv_t_t kernel_mul_mv_t_t<float, float>;
 template [[host_name("kernel_mul_mv_f16_f32")]]   kernel mul_mv_t_t kernel_mul_mv_t_t<half,  float>;
+template [[host_name("kernel_mul_mv_f8_e5m2_f32")]] kernel mul_mv_t_t kernel_mul_mv_t_t<ggml_fp8_e5m2_metal, float>;
+template [[host_name("kernel_mul_mv_f8_e5m2_f16")]] kernel mul_mv_t_t kernel_mul_mv_t_t<ggml_fp8_e5m2_metal, half>;
 template [[host_name("kernel_mul_mv_f16_f16")]]   kernel mul_mv_t_t kernel_mul_mv_t_t<half,  half>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mv_bf16_f32")]]  kernel mul_mv_t_t kernel_mul_mv_t_t<bfloat, float>;
@@ -1109,7 +1111,7 @@ void kernel_mul_mv_t_t_4_impl(
 
             float sumq = 0.f;
             FOR_UNROLL (short i = 0; i < NF4; ++i) {
-                sumq += dot(float4(xb4[i]), float4(yl4[i]));
+                sumq += dot(unpack_matmul_weights4(xb4[i]), float4(yl4[i]));
             }
 
             sumf[row] += sumq;
@@ -1120,7 +1122,7 @@ void kernel_mul_mv_t_t_4_impl(
 
     for (int i = nb*NB + sgitg*NW + tiisg; i < args.ne00; i += NW*NSG) {
         for (short row = 0; row < NR0; row++) {
-            sumf[row] += ax[row][i] * y[i];
+            sumf[row] += unpack_matmul_weight(ax[row][i]) * y[i];
         }
     }
 
@@ -1164,6 +1166,8 @@ typedef decltype(kernel_mul_mv_t_t_4<half, half4, half, half4>) mul_mv_t_t_4;
 
 template [[host_name("kernel_mul_mv_f32_f32_4")]]   kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<float, float4, float, float4>;
 template [[host_name("kernel_mul_mv_f16_f32_4")]]   kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<half,  half4,  float, float4>;
+template [[host_name("kernel_mul_mv_f8_e5m2_f32_4")]] kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<ggml_fp8_e5m2_metal, ggml_fp8_e5m2x4_metal, float, float4>;
+template [[host_name("kernel_mul_mv_f8_e5m2_f16_4")]] kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<ggml_fp8_e5m2_metal, ggml_fp8_e5m2x4_metal, half, half4>;
 template [[host_name("kernel_mul_mv_f16_f16_4")]]   kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<half,  half4,  half,  half4>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mv_bf16_f32_4")]]  kernel mul_mv_t_t_4 kernel_mul_mv_t_t_4<bfloat, bfloat4, float,  float4>;
@@ -1203,7 +1207,7 @@ void kernel_mul_mv_t_t_short_impl(
     float res = 0.0f;
 
     for (int i = 0; i < args.ne00; ++i) {
-        res += (float) x[i] * (float) y[i];
+        res += (float) unpack_matmul_weight(x[i]) * (float) y[i];
     }
 
     dst_f32[(uint64_t)r1*args.ne0 + r0] = res;
@@ -1230,6 +1234,8 @@ typedef decltype(kernel_mul_mv_t_t_short<half, half>) mul_mv_t_t_short_t;
 
 template [[host_name("kernel_mul_mv_f32_f32_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<float, float>;
 template [[host_name("kernel_mul_mv_f16_f32_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<half,  float>;
+template [[host_name("kernel_mul_mv_f8_e5m2_f32_short")]] kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<ggml_fp8_e5m2_metal, float>;
+template [[host_name("kernel_mul_mv_f8_e5m2_f16_short")]] kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<ggml_fp8_e5m2_metal, half>;
 template [[host_name("kernel_mul_mv_f16_f16_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<half,  half>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mv_bf16_f32_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<bfloat, float>;
@@ -3393,11 +3399,13 @@ typedef decltype(kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_4_disp<float, float4,
 
 template [[host_name("kernel_mul_mv_id_f32_f32")]]     kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_disp<float, float>>>;
 template [[host_name("kernel_mul_mv_id_f16_f32")]]     kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_disp<half,  float>>>;
+template [[host_name("kernel_mul_mv_id_f8_e5m2_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_disp<ggml_fp8_e5m2_metal, float>>>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mv_id_bf16_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_disp<bfloat, float>>>;
 #endif
 template [[host_name("kernel_mul_mv_id_f32_f32_4")]]   kernel kernel_mul_mv_id_4_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_4_disp<float, float4, float, float4>>>;
 template [[host_name("kernel_mul_mv_id_f16_f32_4")]]   kernel kernel_mul_mv_id_4_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_4_disp<half,  half4,  float, float4>>>;
+template [[host_name("kernel_mul_mv_id_f8_e5m2_f32_4")]] kernel kernel_mul_mv_id_4_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_4_disp<ggml_fp8_e5m2_metal, ggml_fp8_e5m2x4_metal, float, float4>>>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mv_id_bf16_f32_4")]]  kernel kernel_mul_mv_id_4_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_4_disp<bfloat, bfloat4, float, float4>>>;
 #endif
