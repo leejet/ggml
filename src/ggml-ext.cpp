@@ -184,6 +184,7 @@ struct ggml_ext_plan {
     const ggml_ext_graph_executor * executor = nullptr;
     void * executor_state = nullptr;
     bool reusable = false;
+    bool submitted = false;
     bool executed = false;
     std::vector<char> replay_key;
 };
@@ -608,7 +609,28 @@ void ggml_ext_plan_free(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace)
     if (!plan) {
         return;
     }
-    ggml_backend_synchronize(plan->backend);
+    if (plan->submitted) {
+        ggml_backend_synchronize(plan->backend);
+    }
+    ggml_ext_plan_free_completed(plan, workspace);
+}
+
+bool ggml_ext_plan_detach_workspace(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace) {
+    // A replay retains addresses in its original workspace.
+    if (plan && plan->reusable) {
+        return false;
+    }
+    if (plan) {
+        *workspace = plan->workspace;
+        plan->workspace = nullptr;
+    }
+    return true;
+}
+
+void ggml_ext_plan_free_completed(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace) {
+    if (!plan) {
+        return;
+    }
     if (plan->reusable && plan->executed && plan->executor_state) {
         ggml_ext_replay_store(plan);
     }
@@ -697,6 +719,7 @@ ggml_status ggml_ext_plan_compute(ggml_ext_plan * plan, ggml_cgraph * graph) {
             return GGML_STATUS_ALLOC_FAILED;
         }
     }
+    plan->submitted = true;
     if (plan->executor_state) {
         struct invocation { ggml_ext_plan * plan; ggml_cgraph * graph; } call = {plan, graph};
         auto status = plan->executor->compute(plan->executor_state, graph, [](void * opaque) {

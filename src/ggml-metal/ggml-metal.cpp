@@ -630,6 +630,10 @@ static void ggml_backend_metal_event_record(ggml_backend_t backend, ggml_backend
     ggml_metal_event_record(ctx, ev);
 }
 
+static bool ggml_backend_metal_event_query(ggml_backend_event_t event) {
+    return ggml_metal_event_query((ggml_metal_event_t) event->context);
+}
+
 static void ggml_backend_metal_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
     ggml_metal_event_t ev = (ggml_metal_event_t)event->context;
@@ -674,6 +678,9 @@ static ggml_backend_i ggml_backend_metal_i = {
     /* .event_record            = */ ggml_backend_metal_event_record,
     /* .event_wait              = */ ggml_backend_metal_event_wait,
     /* .graph_optimize          = */ ggml_backend_metal_graph_optimize,
+    /* .event_query             = */ ggml_backend_metal_event_query,
+    /* .ordered_execution       = */ true,
+    /* .device_event_wait       = */ true,
 };
 
 static ggml_guid_t ggml_backend_metal_guid(void) {

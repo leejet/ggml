@@ -302,8 +302,11 @@ struct ggml_backend_vk_buffer_type_context {
 
 struct vk_command_buffer {
     vk::CommandBuffer buf;
-    uint64_t use_counter = 0;
     bool in_use = false;
+    std::shared_ptr<struct vk_event> completion;
+    uint64_t completion_value = 0;
+    // The producer can retire before this command buffer consumes its wait.
+    std::vector<std::shared_ptr<struct vk_event>> waits;
 };
 
 struct vk_queue;
@@ -1129,6 +1132,8 @@ struct vk_semaphore {
 };
 
 struct vk_event {
+    vk::Device device;
+    ~vk_event();
     bool timeline_only = false;
     std::vector<vk::Event> events_free; // Events available for reuse
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
@@ -1136,8 +1141,6 @@ struct vk_event {
     bool has_event;
 
     vk_semaphore tl_semaphore;
-    vk_command_buffer* cmd_buffer = nullptr;
-    uint64_t cmd_buffer_use_counter = 0;
 };
 
 struct vk_submission {

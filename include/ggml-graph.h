@@ -29,6 +29,21 @@ GGML_API bool ggml_graph_cpy_mapped(const struct ggml_cgraph * src, struct ggml_
 // This preserves external consumers when constructing an inference graph segment.
 GGML_API bool ggml_graph_cpy_use_counts(const struct ggml_cgraph * src, struct ggml_cgraph * dst);
 
+// Same-queue arena reuse and cross-queue waits are independent capabilities.
+GGML_API bool ggml_backend_supports_ordered_submissions(ggml_backend_t backend);
+GGML_API bool ggml_backend_supports_device_event_wait(ggml_backend_t backend);
+
+// After a successful async compute, detach a single ordered device submission.
+// Returns NULL without changing the scheduler if unsupported. A non-NULL result
+// permits reset and allocation of the next graph on the same stream. Keep the
+// backend and external storage alive until completion. Free waits if necessary.
+typedef struct ggml_backend_submission * ggml_backend_submission_t;
+GGML_API ggml_backend_submission_t ggml_backend_sched_defer(ggml_backend_sched_t sched);
+// Borrowed until submission_free. Other queues can wait on this event.
+GGML_API ggml_backend_event_t ggml_backend_submission_event(ggml_backend_submission_t submission);
+GGML_API bool ggml_backend_submission_ready(ggml_backend_submission_t submission);
+GGML_API void ggml_backend_submission_free(ggml_backend_submission_t submission);
+
 // Executes nodes [first, last) with the original graph's use counts. No graph ownership
 // is transferred. Tensor storage must already be allocated; invalid bounds fail.
 GGML_API enum ggml_status ggml_backend_graph_compute_async_range(ggml_backend_t backend,

@@ -25,6 +25,8 @@ bool ggml_ext_dev_supports_op(ggml_backend_dev_t device, const ggml_tensor * nod
 ggml_ext_plan * ggml_ext_plan_create(ggml_backend_t backend, ggml_cgraph * graph,
         ggml_backend_graph_optimize_params * params, bool allow_fusion);
 void ggml_ext_plan_free(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace = nullptr);
+bool ggml_ext_plan_detach_workspace(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace);
+void ggml_ext_plan_free_completed(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace = nullptr);
 bool ggml_ext_plan_reuse_workspace(ggml_ext_plan * plan, ggml_backend_buffer_t workspace);
 void ggml_ext_backend_free(ggml_backend_t backend);
 size_t ggml_ext_plan_workspace_size(const ggml_ext_plan * plan);

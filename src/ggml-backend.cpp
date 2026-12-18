@@ -9,8 +9,9 @@
 #endif
 
 #include "ggml-backend.h"
+#include "ggml-graph.h"
 #include "ggml-backend-impl.h"
-#include "ggml-alloc.h"
+#include "ggml-alloc-impl.h"
 #include "ggml-impl.h"
 #include "ggml-ext-impl.h"
 
@@ -1201,6 +1202,9 @@ struct ggml_backend_sched {
     ggml_backend_t backends[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_buffer_type_t bufts[GGML_SCHED_MAX_BACKENDS];
     ggml_gallocr_t galloc;
+    bool submitted;
+    bool deferred;
+    ggml_backend_buffer_t deferred_workspace;
 
     // hash map of the nodes in the graph
     struct ggml_hash_set  hash_set;
@@ -1936,6 +1940,20 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
             }
         }
     }
+    if (sched->deferred) {
+        // Only a single ordered split can safely overwrite the last graph's arena
+        // and scratch without waiting for the device.
+        auto & first = sched->splits[0];
+        if (reuse_workspaces && sched->n_splits == 1 && first.backend_id == 0 && first.n_inputs == 0 &&
+                (!sched->deferred_workspace || ggml_ext_plan_reuse_workspace(first.ext_plan, sched->deferred_workspace))) {
+            sched->deferred_workspace = nullptr;
+        } else {
+            ggml_backend_synchronize(sched->backends[0]);
+            ggml_backend_buffer_free(sched->deferred_workspace);
+            sched->deferred_workspace = nullptr;
+            sched->deferred = false;
+        }
+    }
     previous_workspaces.clear();
     ggml_gallocr_set_skipped_tensors(sched->galloc, alloc_plan.skipped.data(), alloc_plan.skipped.size());
 
@@ -2112,13 +2130,17 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
         }
 
-        // the re-allocation may cause the split inputs to be moved to a different address
-        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+        // A different graph layout can fit the existing arena. For ordered
+        // submissions, wait only if the allocator actually replaces storage.
+        if (!sched->deferred) {
+            // Preserve cur_copy while split inputs may move.
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
         }
 
-        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        if (!ggml_gallocr_reserve_n_ordered(sched->galloc, &sched->graph, sched->node_backend_ids,
+                                           sched->leaf_backend_ids, sched->deferred ? sched->backends[0] : nullptr)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
@@ -2417,9 +2439,73 @@ ggml_backend_sched_t ggml_backend_sched_new(
     return sched;
 }
 
+bool ggml_backend_supports_ordered_submissions(ggml_backend_t backend) {
+    return backend && backend->iface.ordered_execution && backend->iface.event_query &&
+           backend->iface.event_record && backend->device && backend->device->iface.event_new &&
+           backend->device->iface.event_free && backend->device->iface.event_synchronize;
+}
+
+bool ggml_backend_supports_device_event_wait(ggml_backend_t backend) {
+    return backend && backend->iface.device_event_wait && backend->iface.event_wait;
+}
+
+struct ggml_backend_submission {
+    ggml_backend_event_t event;
+    ggml_ext_plan * plan;
+    bool (*ready)(ggml_backend_event_t);
+};
+
+ggml_backend_submission_t ggml_backend_sched_defer(ggml_backend_sched_t sched) {
+    if (!sched->is_alloc || !sched->submitted || sched->n_backends == 1 || sched->n_copies != 1 ||
+            sched->n_splits != 1 || sched->callback_eval ||
+            sched->splits[0].backend_id != 0 || sched->splits[0].n_inputs != 0) {
+        return nullptr;
+    }
+    auto backend = sched->backends[0];
+    if (!ggml_backend_supports_ordered_submissions(backend)) {
+        return nullptr;
+    }
+    auto submission = std::make_unique<ggml_backend_submission>();
+    submission->ready = backend->iface.event_query;
+    submission->event = ggml_backend_event_new(backend->device);
+    submission->plan = sched->splits[0].ext_plan;
+    if (!submission->event || !ggml_ext_plan_detach_workspace(submission->plan, &sched->deferred_workspace)) {
+        ggml_backend_event_free(submission->event);
+        return nullptr;
+    }
+    ggml_backend_event_record(submission->event, backend);
+    sched->splits[0].ext_plan = nullptr;
+    sched->deferred = true;
+    sched->is_alloc = false;
+    return submission.release();
+}
+
+ggml_backend_event_t ggml_backend_submission_event(ggml_backend_submission_t submission) {
+    return submission->event;
+}
+
+bool ggml_backend_submission_ready(ggml_backend_submission_t submission) {
+    return submission->ready(submission->event);
+}
+
+void ggml_backend_submission_free(ggml_backend_submission_t submission) {
+    if (submission) {
+        if (!ggml_backend_submission_ready(submission)) {
+            ggml_backend_event_synchronize(submission->event);
+        }
+        ggml_backend_event_free(submission->event);
+        ggml_ext_plan_free_completed(submission->plan);
+        delete submission;
+    }
+}
+
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
+    }
+    if (sched->deferred) {
+        ggml_backend_synchronize(sched->backends[0]);
+        ggml_backend_buffer_free(sched->deferred_workspace);
     }
     for (int i = 0; i < sched->n_splits; ++i) {
         ggml_ext_plan_free(sched->splits[i].ext_plan);
@@ -2471,8 +2557,11 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 
     ggml_backend_sched_reset(sched);
 
-    ggml_backend_sched_synchronize(sched);
-
+    // A scheduler used only for measurement owns no pending device work.
+    // Synchronizing it would also stall an execution scheduler on the same backend.
+    if (sched->submitted) {
+        ggml_backend_sched_synchronize(sched);
+    }
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
@@ -2535,6 +2624,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
+    sched->submitted = true;
     return ggml_backend_sched_compute_splits(sched);
 }
 
@@ -2542,6 +2632,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
+    }
+    sched->submitted = false;
+    if (!sched->deferred_workspace) {
+        sched->deferred = false;
     }
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
@@ -2609,6 +2703,9 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
 
     size_t size = ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+    if (backend_index == 0 && sched->deferred_workspace) {
+        size += ggml_backend_buffer_get_size(sched->deferred_workspace);
+    }
     for (int i = 0; i < sched->n_splits; ++i) {
         if (sched->splits[i].backend_id == backend_index) {
             size += ggml_ext_plan_workspace_size(sched->splits[i].ext_plan);

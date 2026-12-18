@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-    #define GGML_BACKEND_API_VERSION 3
+    #define GGML_BACKEND_API_VERSION 4
 
     //
     // Backend buffer type
@@ -167,6 +167,14 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // Optional. Query must never block. Ordered execution permits reusing the
+        // graph arena on the same queue after recording a completion event.
+        bool (*event_query)(ggml_backend_event_t event);
+        bool ordered_execution;
+        // A wait can be enqueued without blocking the host. The queue retains
+        // any native resources it needs after the recording has completed.
+        bool device_event_wait;
     };
 
     struct ggml_backend {
