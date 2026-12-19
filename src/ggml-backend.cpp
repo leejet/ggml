@@ -2503,18 +2503,25 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    // A later plan can fail to synchronize. Keep the scheduler queryable
+    // and retry only the resources that still belong to it.
     if (sched->deferred) {
         ggml_backend_synchronize(sched->backends[0]);
         ggml_backend_buffer_free(sched->deferred_workspace);
+        sched->deferred_workspace = nullptr;
+        sched->deferred = false;
     }
     for (int i = 0; i < sched->n_splits; ++i) {
         ggml_ext_plan_free(sched->splits[i].ext_plan);
+        sched->splits[i].ext_plan = nullptr;
     }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
+            sched->events[b][c] = nullptr;
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        sched->prefetch_events[b] = nullptr;
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
