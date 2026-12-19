@@ -4286,6 +4286,8 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
     return false;
 }
 
+static ggml_backend_buffer_type ggml_vk_make_host_buffer_type(const ggml_backend_buffer_type & type);
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -5264,6 +5266,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         };
 
         device->idx = idx;
+        device->host_buffer_type = ggml_vk_make_host_buffer_type(device->buffer_type);
 
         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
 
@@ -13977,7 +13980,8 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     VK_LOG_MEMORY("ggml_backend_vk_host_buffer_type_alloc_buffer(" << size << ")");
 
     size += 32;  // Behave like the CPU buffer type
-    void * ptr = ggml_vk_host_malloc(size);
+    auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
+    void * ptr = ggml_vk_host_malloc(ctx->device, size);
     if (ptr == nullptr) {
         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory\n");
         // fallback to cpu buffer
@@ -13994,19 +13998,15 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
 }
 
 static size_t ggml_backend_vk_host_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-    return vk_instance.devices[0]->properties.limits.minMemoryMapAlignment;
-
-    UNUSED(buft);
+    return static_cast<ggml_backend_vk_buffer_type_context *>(buft->context)->device->properties.limits.minMemoryMapAlignment;
 }
 
 static size_t ggml_backend_vk_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
-    return vk_instance.devices[0]->suballocation_block_size;
-
-    UNUSED(buft);
+    return static_cast<ggml_backend_vk_buffer_type_context *>(buft->context)->device->suballocation_block_size;
 }
 
-ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
-    static struct ggml_backend_buffer_type ggml_backend_vk_buffer_type_host = {
+static ggml_backend_buffer_type ggml_vk_make_host_buffer_type(const ggml_backend_buffer_type & type) {
+    return {
         /* .iface    = */ {
             /* .get_name            = */ ggml_backend_vk_host_buffer_type_name,
             /* .alloc_buffer        = */ ggml_backend_vk_host_buffer_type_alloc_buffer,
@@ -14017,15 +14017,14 @@ ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
             /* .get_alloc_size_n    = */ NULL,
             /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
         },
-        /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), 0),
-        /* .context  = */ nullptr,
+        /* .device   = */ type.device,
+        /* .context  = */ type.context,
     };
+}
 
-    // Make sure device 0 is initialized
+ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
     ggml_vk_instance_init();
-    ggml_vk_get_device(0);
-
-    return &ggml_backend_vk_buffer_type_host;
+    return &ggml_vk_get_device(0)->host_buffer_type;
 }
 
 static const char * ggml_backend_vk_name(ggml_backend_t backend) {
@@ -16660,8 +16659,13 @@ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_buffer_type(ggml_ba
 }
 
 static ggml_backend_buffer_type_t ggml_backend_vk_device_get_host_buffer_type(ggml_backend_dev_t dev) {
-    UNUSED(dev);
-    return ggml_backend_vk_host_buffer_type();
+    const auto idx = static_cast<ggml_backend_vk_device_context *>(dev->context)->device;
+    // Keep the shared host pool only for devices that can import its pages.
+    // Other devices need a native mapping on their own transfer queue.
+    if (vk_instance.multi_device && vk_instance.device_host_buffer_import[idx]) {
+        return ggml_backend_vk_host_buffer_type();
+    }
+    return &ggml_vk_get_device(idx)->host_buffer_type;
 }
 
 static enum ggml_backend_dev_type ggml_backend_vk_device_get_type(ggml_backend_dev_t dev) {
