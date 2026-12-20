@@ -5,6 +5,7 @@
 #if defined(VK_KHR_cooperative_matrix)
 static ggml_type ggml_vk_ext_component_type(int type) {
     switch (type) {
+        case VK_COMPONENT_TYPE_BFLOAT16_KHR: return GGML_TYPE_BF16;
         case VK_COMPONENT_TYPE_FLOAT16_KHR: return GGML_TYPE_F16;
         case VK_COMPONENT_TYPE_FLOAT32_KHR: return GGML_TYPE_F32;
         case VK_COMPONENT_TYPE_FLOAT64_KHR: return GGML_TYPE_F64;
@@ -4825,6 +4826,21 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->bf16 = false;
 #endif
 
+#if defined(VK_KHR_cooperative_matrix)
+        const auto add_extension_matrix = [&](VkScopeKHR scope, const ggml_ext_vulkan_matrix_properties & entry) {
+            if (scope != VK_SCOPE_WORKGROUP_KHR && scope != VK_SCOPE_SUBGROUP_KHR) {
+                return;
+            }
+            for (auto type : {entry.a, entry.b, entry.accumulator, entry.result}) {
+                if (type == GGML_TYPE_COUNT ||
+                    (type == GGML_TYPE_BF16 && (!device->bf16 || !bfloat16_features.shaderBFloat16CooperativeMatrix))) {
+                    return;
+                }
+            }
+            device->extension_matrix_properties.push_back(entry);
+        };
+#endif
+
         device->dot2_f16 = dot2_f16_support && dot2_features.shaderMixedFloatDotProductFloat16AccFloat32;
         device->ocp_fp4 = ocp_microscaling_extension && ocp_microscaling_features.shaderFloat4 &&
                           shader_float8_extension && shader_float8_features.shaderFloat8 &&
@@ -4903,17 +4919,12 @@ vk_device ggml_vk_get_device(size_t idx) {
                 // need to support fp16*fp16 with fp16/fp32 accumulator, for workgroupsize 128
                 // with 32x16x16 and 256 with 32x32x16.
                 for (auto &prop : flexible_dimensions) {
-                    const ggml_ext_vulkan_matrix_properties entry = {
+                    add_extension_matrix(prop.scope, {
                         ggml_vk_ext_component_type(prop.AType), ggml_vk_ext_component_type(prop.BType),
                         ggml_vk_ext_component_type(prop.CType), ggml_vk_ext_component_type(prop.ResultType),
                         prop.MGranularity, prop.NGranularity, prop.KGranularity, prop.workgroupInvocations,
                         prop.scope == VK_SCOPE_WORKGROUP_KHR, true, prop.saturatingAccumulation != VK_FALSE,
-                    };
-                    if (entry.a != GGML_TYPE_COUNT && entry.b != GGML_TYPE_COUNT &&
-                        entry.accumulator != GGML_TYPE_COUNT && entry.result != GGML_TYPE_COUNT &&
-                        (prop.scope == VK_SCOPE_WORKGROUP_KHR || prop.scope == VK_SCOPE_SUBGROUP_KHR)) {
-                        device->extension_matrix_properties.push_back(entry);
-                    }
+                    });
 
                     if (prop.saturatingAccumulation == VK_FALSE &&
                         prop.scope == VK_SCOPE_WORKGROUP_KHR) {
@@ -5021,17 +5032,12 @@ vk_device ggml_vk_get_device(size_t idx) {
             VK_LOG_DEBUG("ggml_vulkan: Cooperative Matrix Shapes: " << cm_props.size());
 
             for (auto& prop : cm_props) {
-                const ggml_ext_vulkan_matrix_properties entry = {
+                add_extension_matrix(prop.scope, {
                     ggml_vk_ext_component_type(prop.AType), ggml_vk_ext_component_type(prop.BType),
                     ggml_vk_ext_component_type(prop.CType), ggml_vk_ext_component_type(prop.ResultType),
                     prop.MSize, prop.NSize, prop.KSize, device->subgroup_size,
                     prop.scope == VK_SCOPE_WORKGROUP_KHR, false, prop.saturatingAccumulation != VK_FALSE,
-                };
-                if (entry.a != GGML_TYPE_COUNT && entry.b != GGML_TYPE_COUNT &&
-                    entry.accumulator != GGML_TYPE_COUNT && entry.result != GGML_TYPE_COUNT &&
-                    (prop.scope == VK_SCOPE_WORKGROUP_KHR || prop.scope == VK_SCOPE_SUBGROUP_KHR)) {
-                    device->extension_matrix_properties.push_back(entry);
-                }
+                });
 
                 VK_LOG_DEBUG("ggml_vulkan: M: " << prop.MSize << " N: " << prop.NSize << " K: " << prop.KSize << " A: " << vk::to_string((vk::ComponentTypeKHR)prop.AType) << " B: " << vk::to_string((vk::ComponentTypeKHR)prop.BType) << " C: " << vk::to_string((vk::ComponentTypeKHR)prop.CType) << " Result: " << vk::to_string((vk::ComponentTypeKHR)prop.ResultType) << " saturatingAccumulation: " << prop.saturatingAccumulation << " scope: " << vk::to_string((vk::ScopeKHR)prop.scope));
 
