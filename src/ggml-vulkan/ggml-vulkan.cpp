@@ -6,6 +6,7 @@
 static ggml_type ggml_vk_ext_component_type(int type) {
     switch (type) {
         case VK_COMPONENT_TYPE_BFLOAT16_KHR: return GGML_TYPE_BF16;
+        case VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT: return GGML_TYPE_F8_E4M3;
         case VK_COMPONENT_TYPE_FLOAT16_KHR: return GGML_TYPE_F16;
         case VK_COMPONENT_TYPE_FLOAT32_KHR: return GGML_TYPE_F32;
         case VK_COMPONENT_TYPE_FLOAT64_KHR: return GGML_TYPE_F64;
@@ -4833,6 +4834,8 @@ vk_device ggml_vk_get_device(size_t idx) {
             }
             for (auto type : {entry.a, entry.b, entry.accumulator, entry.result}) {
                 if (type == GGML_TYPE_COUNT ||
+                    (type == GGML_TYPE_F8_E4M3 && (!shader_float8_extension || !shader_float8_features.shaderFloat8 ||
+                                                   !shader_float8_features.shaderFloat8CooperativeMatrix)) ||
                     (type == GGML_TYPE_BF16 && (!device->bf16 || !bfloat16_features.shaderBFloat16CooperativeMatrix))) {
                     return;
                 }
