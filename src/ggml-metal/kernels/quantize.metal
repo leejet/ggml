@@ -11,10 +11,6 @@ struct ggml_fp8_e4m3_metal {
     uint8_t value;
 };
 
-struct ggml_fp8_e5m2_metal {
-    uint8_t value;
-};
-
 static inline float fp8_e4m3_to_fp32(uint8_t x) {
     const uint32_t sign     = x >> 7;
     const uint32_t exponent = (x >> 3) & 0x0f;

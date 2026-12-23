@@ -1049,6 +1049,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
+        case GGML_TYPE_F8_E5M2:
             {
                 if (ne00 < 32) {
                     nsg = 1;
@@ -1351,6 +1352,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
+        case GGML_TYPE_F8_E5M2:
             {
                 nsg = std::min(4, (ne00 + 127) / 128);
                 nr0 = 2;
