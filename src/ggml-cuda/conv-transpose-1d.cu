@@ -1,88 +1,90 @@
 #include "conv-transpose-1d.cuh"
+#include "col2im-1d.cuh"
 
-static  __global__ void conv_transpose_1d_kernel(
-        const int s0, const int p0, const int d0, const int output_size,
-        const int src0_ne0, const int src0_ne1, const int src0_ne2, const int src0_ne3,
-        const int src1_ne0, const int src1_ne1, const int src1_ne2, const int src1_ne3,
-        const int dst_ne0, const int dst_ne1, const int dst_ne2, const int dst_ne3,
-        const float * src0, const float * src1,  float * dst) {
-    int global_index = threadIdx.x + blockIdx.x * blockDim.x;
-    if (global_index >= output_size) {
+static __global__ void conv_transpose_1d_kernel(
+        const float * __restrict__ weight, const float * __restrict__ input, float * __restrict__ dst,
+        int64_t K, int64_t OC, int64_t IC, int64_t T_in, int64_t T_out, int s0) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T_out * OC) {
         return;
     }
 
-    int out_t = global_index % dst_ne0;
-    int out_ch = (global_index / dst_ne0) % dst_ne1;
-    int plane = global_index / (dst_ne0 * dst_ne1);
+    const int64_t oc      = idx / T_out;
+    const int64_t t       = idx % T_out;
+    const int64_t last    = min(t / s0, T_in - 1);
+    const int64_t first_k = t - last * s0;
+    const int64_t end_k   = min(K, t + 1);
 
-    float accumulator = 0;
-
-    for (int c = 0; c < src0_ne2; c++) {
-        int kernel_offset = src0_ne0 * (out_ch + src0_ne1 * c);
-        int input_offset = src1_ne0 * (c + src1_ne1 * plane);
-
-        for (int k = 0; k < src0_ne0; k++) {
-            int input_numer = out_t + p0 - k*d0;
-            if (input_numer < 0 || input_numer % s0 != 0) {
-                continue;
-            }
-
-            int input_t = input_numer / s0;
-            if (input_t >= src1_ne0) {
-                continue;
-            }
-
-            accumulator += src0[kernel_offset + k] * src1[input_offset + input_t];
+    float sum = 0.0f;
+    for (int64_t c = 0; c < IC; ++c) {
+        int64_t in_t = last;
+        for (int64_t k = first_k; k < end_k; k += s0, --in_t) {
+            sum += weight[(c * OC + oc) * K + k] * input[c * T_in + in_t];
         }
     }
-    dst[global_index] = accumulator;
-    GGML_UNUSED_VARS(src0_ne3, src1_ne2, src1_ne3, dst_ne2, dst_ne3);
-}
-
-static void conv_transpose_1d_f32_f32_cuda(
-        const int s0, const int p0, const int d0, const int output_size,
-        const int src0_ne0, const int src0_ne1, const int src0_ne2, const int src0_ne3,
-        const int src1_ne0, const int src1_ne1, const int src1_ne2, const int src1_ne3,
-        const int dst_ne0, const int dst_ne1, const int dst_ne2, const int dst_ne3,
-        const float * src0, const float * src1,  float * dst,
-        cudaStream_t stream) {
-
-    const int num_blocks = (output_size + CUDA_CONV_TRANPOSE_1D_BLOCK_SIZE - 1) / CUDA_CONV_TRANPOSE_1D_BLOCK_SIZE;
-    conv_transpose_1d_kernel<<<num_blocks,CUDA_CONV_TRANPOSE_1D_BLOCK_SIZE, 0, stream>>>(
-        s0,p0,d0,output_size,
-        src0_ne0, src0_ne1,  src0_ne2, src0_ne3,
-        src1_ne0, src1_ne1,  src1_ne2, src1_ne3,
-        dst_ne0,  dst_ne1,   dst_ne2,  dst_ne3,
-        src0,src1, dst);
+    dst[idx] = sum;
 }
 
 void ggml_cuda_op_conv_transpose_1d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
-    const float * src0_d = (const float *)src0->data;
-
     const ggml_tensor * src1 = dst->src[1];
-    const float * src1_d = (const float *)src1->data;
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(src1));
+    GGML_ASSERT(ggml_is_matrix(src1) && src0->ne[3] == 1);
 
-    float * dst_d = (float *)dst->data;
-    cudaStream_t stream = ctx.stream();
+    const float * weight = (const float *) src0->data;
+    const float * input  = (const float *) src1->data;
+    float * output       = (float *) dst->data;
+    const int64_t K      = src0->ne[0];
+    const int64_t OC     = src0->ne[1];
+    const int64_t IC     = src0->ne[2];
+    const int64_t T_in   = src1->ne[0];
+    const int64_t T_out  = dst->ne[0];
+    const int s0         = dst->op_params[0];
+    GGML_ASSERT(s0 > 0 && dst->op_params[1] == 0 && dst->op_params[2] == 1);
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32);
+    if (ggml_is_empty(src0) || ggml_is_empty(src1)) {
+        CUDA_CHECK(cudaMemsetAsync(output, 0, ggml_nbytes(dst), ctx.stream()));
+        return;
+    }
 
-    GGML_ASSERT(ggml_is_contiguous(src0));
-    GGML_ASSERT(ggml_is_contiguous(src1));
+    // Tile independent output channels to bound scratch space and keep col2im indices in int range.
+    constexpr int64_t max_col_bytes = 16 * 1024 * 1024;
+    const int64_t max_channels = max_col_bytes / sizeof(float) / K / T_in;
+    const int64_t tile = std::min({OC, max_channels, INT_MAX / T_out});
+    const bool fits_gemm = tile > 0 && K <= INT_MAX / OC && IC <= INT_MAX;
 
-    const int32_t * opts = (const int32_t *)dst->op_params;
+    // Small reductions and short tiles don't amortize writing and rereading the columns.
+    constexpr int64_t min_input_channels = 8;
+    constexpr int64_t min_tile_macs = 8 * 1024 * 1024;
+    const bool use_gemm = fits_gemm && IC >= min_input_channels && K * tile * T_in * IC >= min_tile_macs;
+    if (!use_gemm) {
+        const int block_size = CUDA_CONV_TRANPOSE_1D_BLOCK_SIZE;
+        const int64_t blocks = (T_out * OC + block_size - 1) / block_size;
+        conv_transpose_1d_kernel<<<blocks, block_size, 0, ctx.stream()>>>(
+            weight, input, output, K, OC, IC, T_in, T_out, s0);
+        return;
+    }
 
-    const int s0 = opts[0];
-    const int p0 = 0;//opts[3];
-    const int d0 = 1;//opts[4];
-
-    const int64_t output_size = ggml_nelements(dst);
-
-    conv_transpose_1d_f32_f32_cuda(s0, p0, d0, output_size,
-        src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
-        src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
-        dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
-        src0_d, src1_d, dst_d, stream);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUBLAS_VER_MAJOR >= 11
+    constexpr auto compute_type = CUBLAS_COMPUTE_32F_PEDANTIC;
+#else
+    constexpr auto compute_type = CUBLAS_COMPUTE_32F;
+#endif
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+    ggml_cuda_pool_alloc<float> col(ctx.pool(), K * tile * T_in);
+    cublasHandle_t handle = ctx.cublas_handle();
+    const int lda = (int) (K * OC);
+    for (int64_t oc = 0; oc < OC; oc += tile) {
+        const int channels = (int) std::min(tile, OC - oc);
+        const int rows     = (int) K * channels;
+        CUBLAS_CHECK(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                rows, (int) T_in, (int) IC, &alpha,
+                weight + oc * K, CUDA_R_32F, lda,
+                input, CUDA_R_32F, (int) T_in, &beta,
+                col.get(), CUDA_R_32F, rows, compute_type, CUBLAS_GEMM_DEFAULT));
+        ggml_cuda_col2im_1d(ctx.stream(), GGML_TYPE_F32, col.get(), output + oc * T_out,
+                            (int) T_in, (int) T_out, (int) K, channels, s0, 0);
+    }
 }
