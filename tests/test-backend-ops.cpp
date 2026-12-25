@@ -11182,6 +11182,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_transpose_1d({3,2,1,1}, {3,2,2,1}, 1, 0, 1));
     test_cases.emplace_back(new test_conv_transpose_1d({3,2,1,1}, {3,1,2,1}, 1, 0, 1));
     test_cases.emplace_back(new test_conv_transpose_1d({2,1,1,1}, {3,1,1,1}, 1, 0, 1));
+    test_cases.emplace_back(new test_conv_transpose_1d({513,64,1,1}, {5,64,64,1}, 2, 0, 1));
+    test_cases.emplace_back(new test_conv_transpose_1d({1024,64,1,1}, {3,64,64,1}, 4, 0, 1));
+    // More than one CUDA column tile, with a partial final tile.
+    test_cases.emplace_back(new test_conv_transpose_1d({2048,8,1,1}, {256,9,8,1}, 1, 0, 1));
+    // A single output channel exceeds the CUDA column buffer budget.
+    test_cases.emplace_back(new test_conv_transpose_1d({2049,8,1,1}, {2048,1,8,1}, 1, 0, 1));
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         // ConvTranspose1d expressed as mul_mat + col2im (DAC decoder upsampling)
@@ -13863,6 +13869,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_conv_transpose_2d({16, 16, 16, 1}, {3, 3, 8, 16}, 1, kernel_type));
         test_cases.emplace_back(new test_conv_transpose_2d({10, 10, 9, 1}, {3, 3, 1, 9}, 2, kernel_type));
     }
+
+    test_cases.emplace_back(new test_conv_transpose_1d({4096,8,1,1}, {4,4,8,1}, 2, 0, 1));
+    test_cases.emplace_back(new test_conv_transpose_1d({208,1024,1,1}, {9,512,1024,1}, 5, 0, 1));
+    test_cases.emplace_back(new test_conv_transpose_1d({83200,16,1,1}, {4,8,16,1}, 2, 0, 1));
 
     // Memory bound overlap-add of the GEMM + col2im_1d transposed conv path, real vocoder stage shapes
     test_cases.emplace_back(new test_col2im_1d(GGML_TYPE_F32, 16, 512, 2048, 8, 0));
