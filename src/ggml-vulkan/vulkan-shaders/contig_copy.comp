@@ -1,5 +1,7 @@
 #version 450
 
+#extension GL_EXT_shader_8bit_storage : require
+
 #include "types.glsl"
 #include "generic_unary_head.glsl"
 
@@ -20,7 +22,7 @@ void main() {
         [[unroll]] for (uint i = 0; i < num_iter; ++i) {
 
 #if defined(DATA_A_F8_E4M3)
-            float f = f8_e4m3_to_fp32(data_a[get_aoffset() + idx]);
+            float f = e4m3_to_fp32(data_a[get_aoffset() + idx]);
 #if defined(DATA_D_BF16)
             data_d[get_doffset() + idx] = D_TYPE(fp32_to_bf16(f));
 #else
@@ -52,7 +54,7 @@ void main() {
             }
 
 #if defined(DATA_A_F8_E4M3)
-            float f = f8_e4m3_to_fp32(data_a[get_aoffset() + idx]);
+            float f = e4m3_to_fp32(data_a[get_aoffset() + idx]);
 #if defined(DATA_D_BF16)
             data_d[get_doffset() + idx] = D_TYPE(fp32_to_bf16(f));
 #else

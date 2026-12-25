@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 struct ggml_fp8_e5m2_cuda {
     uint8_t value;
