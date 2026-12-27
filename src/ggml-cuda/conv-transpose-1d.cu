@@ -2,6 +2,8 @@
 #include "conv-transpose-1d.cuh"
 #include "col2im-1d.cuh"
 
+#include <algorithm>
+
 static __global__ void conv_transpose_1d_kernel(
         const float * __restrict__ weight, const float * __restrict__ input, float * __restrict__ dst,
         int64_t K, int64_t OC, int64_t IC, int64_t T_in, int64_t T_out, int s0) {
