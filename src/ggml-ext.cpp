@@ -106,7 +106,7 @@ bool ggml_ext_register_kernel_ex(ggml_backend_dev_t device, const ggml_ext_kerne
     if (!device || !desc || desc->abi_version != GGML_EXT_ABI_VERSION || !desc->name || !desc->name[0] ||
         !desc->execute || (!desc->supports && !desc->match) || desc->op <= GGML_OP_NONE || desc->op >= GGML_OP_COUNT ||
         (desc->custom_op && desc->op != GGML_OP_CUSTOM) || (desc->prepare && !desc->destroy) ||
-        (flags & ~uint32_t(GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE)) ||
+        (flags & ~uint32_t(GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE | GGML_EXT_KERNEL_GRAPH_SCRATCH)) ||
         ((flags & GGML_EXT_KERNEL_REPLAY_REUSABLE) && !(flags & GGML_EXT_KERNEL_CAPTURE_SAFE))) {
         return false;
     }
@@ -173,6 +173,7 @@ struct ggml_ext_step {
     void * state = nullptr;
     bool prepared = false;
     size_t workspace_size = 0;
+    ggml_tensor * scratch = nullptr;
 };
 
 struct ggml_ext_plan {
@@ -288,6 +289,9 @@ static std::vector<char> ggml_ext_replay_key(const ggml_ext_plan * plan, const g
         ggml_ext_key_append(key, step.nodes.size());
         ggml_ext_key_append(key, step.kernel);
         ggml_ext_key_append(key, step.workspace_size);
+        // Scratch is only in the allocator's graph, not the executed graph above.
+        ggml_ext_key_append(key, step.scratch ? step.scratch->buffer : nullptr);
+        ggml_ext_key_append(key, step.scratch ? step.scratch->data : nullptr);
     }
     return key;
 }
@@ -491,7 +495,7 @@ static void ggml_ext_optimize_native(ggml_backend_t backend, ggml_cgraph * graph
 }
 
 ggml_ext_plan * ggml_ext_plan_create(ggml_backend_t backend, ggml_cgraph * graph,
-                                    ggml_backend_graph_optimize_params * params, bool allow_fusion) {
+                                    ggml_backend_graph_optimize_params * params, bool allow_fusion, ggml_backend_buffer_type_t buft) {
     auto kernels = ggml_ext_kernels(backend->device);
     if (kernels.empty()) {
         ggml_ext_optimize_native(backend, graph, 0, graph->n_nodes, params);
@@ -568,6 +572,8 @@ ggml_ext_plan * ggml_ext_plan_create(ggml_backend_t backend, ggml_cgraph * graph
     if (plan->steps.empty()) {
         return nullptr;
     }
+    const bool graph_scratch = params && allow_fusion && params->add_scratch &&
+                               buft == ggml_backend_get_default_buffer_type(backend);
     for (auto & step : plan->steps) {
         const auto & desc = step.kernel->desc;
         size_t workspace_size = 0;
@@ -580,6 +586,10 @@ ggml_ext_plan * ggml_ext_plan_create(ggml_backend_t backend, ggml_cgraph * graph
             }
         }
         step.workspace_size = GGML_PAD(workspace_size, ggml_backend_get_alignment(backend));
+        if (graph_scratch && (step.kernel->flags & GGML_EXT_KERNEL_GRAPH_SCRATCH) && step.workspace_size &&
+                step.workspace_size <= INT64_MAX && step.workspace_size <= ggml_backend_buft_get_max_size(buft)) {
+            step.scratch = params->add_scratch(params->user_data, step.workspace_size, step.nodes.front(), step.nodes.back());
+        }
     }
     if (params && allow_fusion && plan->status == GGML_STATUS_SUCCESS) {
         const bool capture_safe = std::all_of(plan->steps.begin(), plan->steps.end(), [](const ggml_ext_step & step) {
@@ -668,7 +678,9 @@ size_t ggml_ext_plan_workspace_size(const ggml_ext_plan * plan) {
     size_t size = 0;
     if (plan) {
         for (const auto & step : plan->steps) {
-            size = std::max(size, step.workspace_size);
+            if (!step.scratch) {
+                size = std::max(size, step.workspace_size);
+            }
         }
     }
     return size;
@@ -687,7 +699,7 @@ static ggml_status ggml_ext_plan_execute(ggml_ext_plan * plan, ggml_cgraph * gra
         }
         const auto & desc = step.kernel->desc;
         ggml_ext_execution_context context = { GGML_EXT_ABI_VERSION, plan->backend,
-                                              step.workspace_size ? plan->workspace : nullptr };
+                                              step.workspace_size && !step.scratch ? plan->workspace : nullptr, step.scratch };
         auto status = desc.execute(&context, step.nodes.data(), (int) step.nodes.size(), step.state, desc.user_data);
         if (status != GGML_STATUS_SUCCESS) {
             return status;

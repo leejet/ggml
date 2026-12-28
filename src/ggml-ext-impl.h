@@ -23,7 +23,7 @@ typedef const ggml_ext_graph_executor * (*ggml_ext_graph_executor_fn)(ggml_backe
 
 bool ggml_ext_dev_supports_op(ggml_backend_dev_t device, const ggml_tensor * node);
 ggml_ext_plan * ggml_ext_plan_create(ggml_backend_t backend, ggml_cgraph * graph,
-        ggml_backend_graph_optimize_params * params, bool allow_fusion);
+        ggml_backend_graph_optimize_params * params, bool allow_fusion, ggml_backend_buffer_type_t buft = nullptr);
 void ggml_ext_plan_free(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace = nullptr);
 bool ggml_ext_plan_detach_workspace(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace);
 void ggml_ext_plan_free_completed(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace = nullptr);

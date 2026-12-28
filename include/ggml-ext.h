@@ -37,6 +37,9 @@ struct ggml_ext_execution_context {
     int abi_version;
     ggml_backend_t backend;
     ggml_backend_buffer_t workspace;
+    // Only for GGML_EXT_KERNEL_GRAPH_SCRATCH. When present, use this tensor's
+    // storage instead of workspace, which is null. Valid only during this step.
+    const struct ggml_tensor * scratch;
 };
 
 // Single-node supports/preferred and fusion match inspect metadata only. They must
@@ -86,6 +89,10 @@ enum ggml_ext_kernel_flags {
     // must belong to the backend or supplied workspace, never per-plan state.
     // Workspace is scratch initialized by recorded work on every execution.
     GGML_EXT_KERNEL_REPLAY_REUSABLE = 2,
+    // Permit the scheduler to allocate prepare's workspace as a graph tensor.
+    // The kernel must also accept the ordinary workspace buffer for direct
+    // execution and plans without graph scratch. Neither may be retained.
+    GGML_EXT_KERNEL_GRAPH_SCRATCH = 4,
 };
 // Existing registrations retain per-execution callbacks (flags = 0).
 GGML_API bool ggml_ext_register_kernel_ex(ggml_backend_dev_t device,

@@ -2038,7 +2038,7 @@ static void ggml_backend_sched_split_graph_impl(ggml_backend_sched_t sched, stru
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
 
         split->ext_plan = ggml_ext_plan_create(sched->backends[split->backend_id], &split->graph,
-                &opt_params, sched->n_copies == 1 && !sched->callback_eval);
+                &opt_params, sched->n_copies == 1 && !sched->callback_eval, sched->bufts[split->backend_id]);
         // Carry exact-size storage between plans without sending it through the idle pool.
         for (auto & entry : previous_workspaces) {
             if (entry.first == split->backend_id && ggml_ext_plan_reuse_workspace(split->ext_plan, entry.second.get())) {
